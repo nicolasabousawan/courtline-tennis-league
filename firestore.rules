@@ -1,0 +1,308 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — CourtLine Community Singles Tennis League
+// ===============================================================
+//
+// Authentication Model:
+//   Visitors are silently signed in with Firebase Anonymous Auth
+//   (`request.auth != null`) so players can open the league link on
+//   their phones and report scores without creating accounts, while
+//   completely unauthenticated requests are blocked.
+//
+//   NOTE: Because Anonymous Auth grants all visitors the same auth
+//   level, these rules are designed as a prototype for a trusted
+//   friend/community league and do NOT enforce server-side
+//   commissioner RBAC or isolate player contact info.
+//
+// Collection: league_settings
+// Document ID: 'default' (only this singleton document is permitted)
+// Fields:
+//   - name: string (required, 1..100 chars) - League display name
+//   - season: string (required, 1..60 chars) - Season label
+//   - location: string (required, 0..140 chars) - Courts / location
+//   - matchFormat: string (required, enum: 'best_of_3_tb' | 'best_of_3' | 'pro_set_8')
+//   - pointsWin: int (required, 0..20) - Standings points for a win
+//   - pointsLoss: int (required, 0..20) - Standings points for a played loss
+//   - pointsWalkoverLoss: int (required, 0..20) - Points for a walkover loss
+//   - pointsBye: int (required, 0..20) - Points for a weekly bye
+//   - commissionerPin: string (required, 1..20 chars) - Client-side UI PIN
+//
+// Collection: players
+// Document ID: {playerId}
+// Fields:
+//   - id: string (required, immutable, == playerId, 1..80 chars)
+//   - name: string (required, 1..80 chars)
+//   - ntrp: string (required, 1..10 chars)
+//   - contact: string (required, 0..80 chars) - Optional handle/contact
+//   - active: bool (required) - Whether included in weekly draws
+//   - avatarColor: string (required, 1..20 chars)
+//   - createdAt: string (required, immutable, 1..40 chars) - ISO 8601 string
+//
+// Collection: weeks
+// Document ID: {weekId}
+// Fields:
+//   - id: string (required, immutable, == weekId, 1..80 chars)
+//   - weekNumber: int (required, 1..100)
+//   - label: string (required, 1..60 chars)
+//   - startDate: string (required, 1..30 chars)
+//   - endDate: string (required, 1..30 chars)
+//   - byePlayerId: string (1..80 chars) | null (required)
+//   - outPlayerIds: list (required, size <= 100)
+//   - createdAt: string (required, immutable, 1..40 chars) - ISO 8601 string
+//
+// Collection: matches
+// Document ID: {matchId}
+// Fields:
+//   - id: string (required, immutable, == matchId, 1..80 chars)
+//   - weekId: string (required, immutable, 1..80 chars)
+//   - player1Id: string (required, 1..80 chars)
+//   - player2Id: string (required, 1..80 chars, != player1Id)
+//   - sets: list of SetScore maps (required, size <= 5)
+//       Each SetScore map: { p1: int (0..99), p2: int (0..99), isMatchTiebreak?: bool | null }
+//   - winnerId: string (== player1Id or == player2Id) | null (required;
+//       must be null when status == 'scheduled', non-null otherwise)
+//   - status: string (required, enum: 'scheduled' | 'completed' | 'walkover' | 'retired')
+//   - submittedBy: string (<= 80 chars) | null (optional)
+//   - completedAt: string (<= 40 chars) | null (optional)
+//   - court: string (<= 80 chars) | null (optional)
+//   - notes: string (<= 300 chars) | null (optional)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isStringInRange(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isIntInRange(val, minVal, maxVal) {
+      return val is int && val >= minVal && val <= maxVal;
+    }
+
+    function isValidList(val, maxSize) {
+      return val is list && val.size() <= maxSize;
+    }
+
+    function isValidOptionalNullableString(data, field, maxLen) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidLeagueSettings(data) {
+      let allowed = [
+        'name',
+        'season',
+        'location',
+        'matchFormat',
+        'pointsWin',
+        'pointsLoss',
+        'pointsWalkoverLoss',
+        'pointsBye',
+        'commissionerPin'
+      ];
+      return hasOnlyAllowedFields(data, allowed) &&
+             hasRequiredFields(data, allowed) &&
+             isStringInRange(data.name, 1, 100) &&
+             isStringInRange(data.season, 1, 60) &&
+             isStringInRange(data.location, 0, 140) &&
+             data.matchFormat is string &&
+             data.matchFormat in ['best_of_3_tb', 'best_of_3', 'pro_set_8'] &&
+             isIntInRange(data.pointsWin, 0, 20) &&
+             isIntInRange(data.pointsLoss, 0, 20) &&
+             isIntInRange(data.pointsWalkoverLoss, 0, 20) &&
+             isIntInRange(data.pointsBye, 0, 20) &&
+             isStringInRange(data.commissionerPin, 1, 20);
+    }
+
+    function isValidPlayer(data, playerId) {
+      let allowed = [
+        'id',
+        'name',
+        'ntrp',
+        'contact',
+        'active',
+        'avatarColor',
+        'createdAt'
+      ];
+      return hasOnlyAllowedFields(data, allowed) &&
+             hasRequiredFields(data, allowed) &&
+             isStringInRange(data.id, 1, 80) &&
+             data.id == playerId &&
+             isStringInRange(data.name, 1, 80) &&
+             isStringInRange(data.ntrp, 1, 10) &&
+             isStringInRange(data.contact, 0, 80) &&
+             data.active is bool &&
+             isStringInRange(data.avatarColor, 1, 20) &&
+             isStringInRange(data.createdAt, 1, 40);
+    }
+
+    function isValidWeek(data, weekId) {
+      let allowed = [
+        'id',
+        'weekNumber',
+        'label',
+        'startDate',
+        'endDate',
+        'byePlayerId',
+        'outPlayerIds',
+        'createdAt'
+      ];
+      return hasOnlyAllowedFields(data, allowed) &&
+             hasRequiredFields(data, allowed) &&
+             isStringInRange(data.id, 1, 80) &&
+             data.id == weekId &&
+             isIntInRange(data.weekNumber, 1, 100) &&
+             isStringInRange(data.label, 1, 60) &&
+             isStringInRange(data.startDate, 1, 30) &&
+             isStringInRange(data.endDate, 1, 30) &&
+             (data.byePlayerId == null || isStringInRange(data.byePlayerId, 1, 80)) &&
+             isValidList(data.outPlayerIds, 100) &&
+             isStringInRange(data.createdAt, 1, 40);
+    }
+
+    function isValidSetScore(s) {
+      return s is map &&
+             s.keys().hasOnly(['p1', 'p2', 'isMatchTiebreak']) &&
+             s.keys().hasAll(['p1', 'p2']) &&
+             isIntInRange(s.p1, 0, 99) &&
+             isIntInRange(s.p2, 0, 99) &&
+             (!('isMatchTiebreak' in s) || s.isMatchTiebreak == null || s.isMatchTiebreak is bool);
+    }
+
+    function isValidSetsList(sets) {
+      return isValidList(sets, 5) &&
+             (sets.size() < 1 || isValidSetScore(sets[0])) &&
+             (sets.size() < 2 || isValidSetScore(sets[1])) &&
+             (sets.size() < 3 || isValidSetScore(sets[2])) &&
+             (sets.size() < 4 || isValidSetScore(sets[3])) &&
+             (sets.size() < 5 || isValidSetScore(sets[4]));
+    }
+
+    function isValidMatch(data, matchId) {
+      let allowed = [
+        'id',
+        'weekId',
+        'player1Id',
+        'player2Id',
+        'sets',
+        'winnerId',
+        'status',
+        'submittedBy',
+        'completedAt',
+        'court',
+        'notes'
+      ];
+      let required = [
+        'id',
+        'weekId',
+        'player1Id',
+        'player2Id',
+        'sets',
+        'winnerId',
+        'status'
+      ];
+      return hasOnlyAllowedFields(data, allowed) &&
+             hasRequiredFields(data, required) &&
+             isStringInRange(data.id, 1, 80) &&
+             data.id == matchId &&
+             isStringInRange(data.weekId, 1, 80) &&
+             isStringInRange(data.player1Id, 1, 80) &&
+             isStringInRange(data.player2Id, 1, 80) &&
+             data.player1Id != data.player2Id &&
+             isValidSetsList(data.sets) &&
+             data.status is string &&
+             data.status in ['scheduled', 'completed', 'walkover', 'retired'] &&
+             (
+               (data.status == 'scheduled' && data.winnerId == null) ||
+               (data.status != 'scheduled' &&
+                data.winnerId is string &&
+                (data.winnerId == data.player1Id || data.winnerId == data.player2Id))
+             ) &&
+             isValidOptionalNullableString(data, 'submittedBy', 80) &&
+             isValidOptionalNullableString(data, 'completedAt', 40) &&
+             isValidOptionalNullableString(data, 'court', 80) &&
+             isValidOptionalNullableString(data, 'notes', 300);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Singleton league configuration document
+    match /league_settings/{docId} {
+      allow read: if isAuthenticated() && docId == 'default';
+      allow create: if isAuthenticated() &&
+                       docId == 'default' &&
+                       isValidLeagueSettings(request.resource.data);
+      allow update: if isAuthenticated() &&
+                       docId == 'default' &&
+                       isValidLeagueSettings(request.resource.data);
+      allow delete: if false;
+    }
+
+    // League roster
+    match /players/{playerId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() &&
+                       isValidPlayer(request.resource.data, playerId);
+      allow update: if isAuthenticated() &&
+                       isValidPlayer(request.resource.data, playerId) &&
+                       areImmutableFieldsUnchanged(['id', 'createdAt']);
+      allow delete: if isAuthenticated();
+    }
+
+    // Weekly schedule metadata
+    match /weeks/{weekId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() &&
+                       isValidWeek(request.resource.data, weekId);
+      allow update: if isAuthenticated() &&
+                       isValidWeek(request.resource.data, weekId) &&
+                       areImmutableFieldsUnchanged(['id', 'createdAt']);
+      allow delete: if isAuthenticated();
+    }
+
+    // Individual singles matches & scores
+    match /matches/{matchId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() &&
+                       isValidMatch(request.resource.data, matchId);
+      allow update: if isAuthenticated() &&
+                       isValidMatch(request.resource.data, matchId) &&
+                       areImmutableFieldsUnchanged(['id', 'weekId']);
+      allow delete: if isAuthenticated();
+    }
+
+    // Default deny for all other paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
